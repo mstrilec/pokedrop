@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-ARG NODE_IMAGE=node:22.20.0-bookworm-slim
+ARG NODE_IMAGE=node:22.23.5-bookworm-slim
 
 # Prisma picks its engines by the OpenSSL it finds at install time too: every Prisma stage needs it.
 FROM ${NODE_IMAGE} AS runtime

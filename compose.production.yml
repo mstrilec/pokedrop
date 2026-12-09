@@ -1,4 +1,11 @@
 # Docker port publishing bypasses ufw: publish on 127.0.0.1 only, or it is open to the LAN.
+#
+# Networks: web is public through Tailscale Funnel, so it only sees the API.
+#   edge   - web <-> api (and their way out to the internet: card images, mail)
+#   egress - worker's way out to the card APIs
+#   data   - internal, no internet: api, worker, migrate <-> postgres, redis
+# The bridge names are fixed because the host firewall (DOCKER-USER) keys on them to keep
+# these containers off the home LAN.
 
 name: pokedrop-prod
 
@@ -8,11 +15,18 @@ x-defaults: &defaults
   # fatal error and spun at 100% CPU for days instead of exiting, so restart never fired.
   init: true
   cpu_shares: 512
+  security_opt: ['no-new-privileges:true']
   logging:
     driver: json-file
     options:
       max-size: 10m
       max-file: '3'
+
+# Our own Node images: no Linux capabilities, nothing writable but /tmp and named volumes.
+x-hardened: &hardened
+  cap_drop: [ALL]
+  read_only: true
+  tmpfs: ['/tmp']
 
 x-api-image: &api-image
   image: pokedrop-api
@@ -32,6 +46,7 @@ services:
       POSTGRES_INITDB_ARGS: '--encoding=UTF8 --locale=C'
     volumes:
       - postgres-data:/var/lib/postgresql/data
+    networks: [data]
     mem_limit: 1g
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
@@ -43,28 +58,38 @@ services:
   redis:
     <<: *defaults
     image: redis:7.4-alpine
-    command: ['redis-server', '--appendonly', 'yes', '--save', '']
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env.production}
+    # Through sh so the password comes from the environment, not from the compose file.
+    command:
+      - sh
+      - -c
+      - exec redis-server --appendonly yes --save '' --requirepass "$$REDIS_PASSWORD"
     volumes:
       - redis-data:/data
+    networks: [data]
     mem_limit: 256m
     healthcheck:
-      test: ['CMD', 'redis-cli', 'ping']
+      test: ['CMD-SHELL', 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -q PONG']
       interval: 5s
       timeout: 3s
       retries: 10
 
   # The release step, run by deploy.sh before the new API starts; `up` never starts it.
   migrate:
-    <<: *api-image
+    <<: [*api-image, *hardened]
     profiles: [release]
     restart: 'no'
+    security_opt: ['no-new-privileges:true']
     command: ['node_modules/.bin/prisma', 'migrate', 'deploy']
+    networks: [data]
     depends_on:
       postgres:
         condition: service_healthy
 
   api:
-    <<: [*defaults, *api-image]
+    <<: [*defaults, *hardened, *api-image]
+    networks: [edge, data]
     depends_on:
       postgres:
         condition: service_healthy
@@ -83,8 +108,9 @@ services:
       start_period: 20s
 
   worker:
-    <<: [*defaults, *api-image]
+    <<: [*defaults, *hardened, *api-image]
     command: ['node', 'dist/worker']
+    networks: [egress, data]
     depends_on:
       postgres:
         condition: service_healthy
@@ -93,7 +119,7 @@ services:
     mem_limit: 768m
 
   web:
-    <<: *defaults
+    <<: [*defaults, *hardened]
     image: pokedrop-web
     build:
       context: .
@@ -105,8 +131,10 @@ services:
       WEB_ORIGIN: ${WEB_BASE_URL}
     ports:
       - '127.0.0.1:3000:3000'
+    # The whole Next cache (optimised images + fetch cache), the only place web writes to.
     volumes:
-      - web-image-cache:/app/apps/web/.next/cache/images
+      - web-next-cache:/app/apps/web/.next/cache
+    networks: [edge]
     depends_on:
       api:
         condition: service_healthy
@@ -122,7 +150,19 @@ services:
       retries: 6
       start_period: 15s
 
+networks:
+  edge:
+    driver_opts:
+      com.docker.network.bridge.name: pd-edge
+  egress:
+    driver_opts:
+      com.docker.network.bridge.name: pd-egress
+  data:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: pd-data
+
 volumes:
   postgres-data:
   redis-data:
-  web-image-cache:
+  web-next-cache:
