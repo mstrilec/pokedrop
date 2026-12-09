@@ -23,7 +23,9 @@ fi
 
 echo "deploy: releasing $(git rev-parse --short HEAD) — $(git log -1 --format=%s)"
 
-compose build
+# --pull and pull: pick up patched base images (node, postgres, redis) on every release.
+compose pull postgres redis
+compose build --pull
 compose up -d --wait postgres redis
 compose run --rm migrate
 compose up -d --wait --remove-orphans api worker web
